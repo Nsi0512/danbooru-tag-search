@@ -1,0 +1,11 @@
+# The search tools and the wiki builder use only the Python standard library.
+# The packages below are optional and needed only by the parts noted.
+
+# Building the posts database from the Parquet snapshot
+# (parquet_columns.py, build_posts.py, import_posts.py, refresh_snapshot.py)
+pyarrow
+
+# The optional DuckDB aggregate: the converter (posts_duckdb.py) and the
+# accelerated count/related route (post_duckdb.py). Without it, count and
+# related still work through the SQLite route.
+duckdb

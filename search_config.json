@@ -1,0 +1,20 @@
+{
+  "wikiDatabase": "danbooru_wiki.db",
+  "postsDatabase": "danbooru_posts.db",
+  "pythonExecutable": "python",
+  "timeoutSeconds": 20,
+  "maxResults": 50,
+  "maxOutputBytes": 65536,
+  "maxDescriptionChars": 8000,
+  "staleDays": 14,
+  "ranking": {
+    "version": 2,
+    "metric": "binary-cosine",
+    "excludedTags": [
+      "1girl",
+      "solo"
+    ],
+    "excludeMeta": true,
+    "approval": "approved"
+  }
+}

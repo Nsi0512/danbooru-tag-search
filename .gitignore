@@ -1,0 +1,18 @@
+# Locally built databases and aggregates (never distributed)
+*.db
+*.duckdb
+
+# Build work areas and fetched data (acquired data must never be committed)
+work/
+*.parquet
+*.sqlite
+*.jsonl
+
+# Search operation log written next to the scripts
+duckdb_operations.log.jsonl
+
+# DuckDB converter working folders
+.duckdb_ext/
+.duckdb_build/
+
+__pycache__/
