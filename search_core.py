@@ -136,7 +136,8 @@ def query(request, config, *, legacy=False):
             result = {'status':'ok' if state(c,'wiki_links').get('status')=='ready' else 'partial','tag':tag,'links':values[:100],'truncated':len(values)>100,'coverage':state(c,'wiki_links')}
         elif action == "status":
             reject_unknown(request, {"action"})
-            result = {"status": "ok", "wikiRows": c.execute("SELECT count(*) FROM wiki_data").fetchone()[0]}
+            result = {"status": "ok", "wikiRows": c.execute("SELECT count(*) FROM wiki_data").fetchone()[0],
+                      "supportedTransports": ["request-json", "request-jsonl"]}
             from tag_metadata import all_states
             result['parts'] = all_states(c)
         else: raise LocalError("unsupported-operation", "未対応の操作です。")

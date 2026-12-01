@@ -134,6 +134,38 @@ echo '{"action":"count","tags":["blue_hair","long_hair"]}' | python search_wiki.
 echo '{"action":"related","tag":"cafe","limit":10}' | python search_wiki.py --request-json
 ```
 
+### Resident mode (JSON Lines)
+
+```text
+python search_wiki.py --config search_config.json --request-jsonl
+```
+
+One process serves many requests in order. Standard input and output are
+UTF-8 JSON Lines: one request per line, one response per line, flushed
+immediately. Nothing but responses is written to stdout. Processing is
+identical to the single-request mode, and all nine actions can be mixed in
+one process.
+
+- Each request is limited to 131,072 bytes (the JSON text, excluding the
+  line feed and one trailing CR). An overlong line is discarded to its end,
+  answered with `invalid-input`, and processing continues with the next
+  line. Empty lines are ignored.
+- A failed request (malformed JSON, unknown action, version mismatch,
+  invalid config, and so on) returns an error response; the process keeps
+  running. Only a config load failure at startup is fatal (message to
+  stderr, exit code 1). EOF on stdin exits with code 0.
+- The config file is reloaded for every request, so config updates take
+  effect from the next request, and the versions in each response describe
+  what was actually used. Databases are opened and closed per request, so
+  no connection or lock is held while waiting, and a replaced database is
+  read with its new data version from the next request.
+- `engineRevision` is pinned to the code loaded at process start. Restart
+  the resident process after replacing the code; comparing a fresh
+  process's `status` `engineRevision` tells whether a restart is needed.
+- Capability check: the `status` response lists `supportedTransports`;
+  resident mode is available when it contains `request-jsonl` (engine
+  2.1.0 and later). Older versions answer `status` without that field.
+
 The nine actions:
 
 | Action | Input | Returns |
