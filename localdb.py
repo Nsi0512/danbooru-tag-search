@@ -12,7 +12,7 @@ import platform
 import uuid
 from datetime import datetime, timezone
 
-ENGINE_VERSION = "2.1.0"
+ENGINE_VERSION = "2.1.1"
 RESPONSE_VERSION = 1
 CATEGORIES = (0, 1, 3, 4, 5)
 WIKI_COLUMNS = [("tag_name", "TEXT", 1), ("category", "INTEGER", 0), ("description", "TEXT", 0)]
