@@ -3,6 +3,10 @@ from __future__ import annotations
 from localdb import LocalError, CATEGORIES, readonly, check_wiki_schema, envelope, bounded
 from datetime import datetime, timezone, timedelta
 
+RESOLVE_ARGUMENTS = {'action', 'tags', 'expectedDataVersion', 'includeWiki', 'wikiLimit', 'descriptionChars', 'includeImplications'}
+DEFAULT_WIKI_LIMIT = 3
+DEFAULT_WIKI_DESCRIPTION_CHARS = 2048
+
 def integer(value, label, low, high):
     if type(value) is not int or not low <= value <= high:
         raise LocalError("invalid-input", f"{label}は{low}〜{high}の整数です。")
@@ -104,6 +108,67 @@ def lookup(c, request, config):
         rows.append({"input": tag, "found": row is not None, "item": item(row) if row else None})
     return {"status": "ok", "rows": rows, "absenceScope": "local-wiki-only"}
 
+def resolve_retrieval(request, config):
+    """Validate resolve's optional retrieval switches before any row is read.
+
+    wikiLimit/descriptionChars are checked even when no block is requested, so a value's
+    acceptance never depends on another flag; ignoring a bad value silently would hide
+    a caller bug until includeWiki is switched on. An omitted descriptionChars is clamped
+    to the configured maximum instead of being validated, because resolve without the new
+    arguments must keep working on a database whose maximum is below the 2048 default.
+    """
+    include_wiki, include_implications = request.get('includeWiki', False), request.get('includeImplications', False)
+    for label, value in (('includeWiki', include_wiki), ('includeImplications', include_implications)):
+        if type(value) is not bool:
+            raise LocalError('invalid-input', f'{label}はbooleanです。')
+    limit = integer(request.get('wikiLimit', DEFAULT_WIKI_LIMIT), 'wikiLimit', 1, 15)
+    if 'descriptionChars' in request:
+        chars = integer(request['descriptionChars'], 'descriptionChars', 0, config['maxDescriptionChars'])
+    else:
+        chars = min(DEFAULT_WIKI_DESCRIPTION_CHARS, config['maxDescriptionChars'])
+    return include_wiki, include_implications, limit, chars
+
+def canonical_targets(rows, eligible):
+    """canonicalTag values in first-appearance order, deduplicated.
+
+    resolve's own row order is reused instead of ORDER BY so that wiki rows and byTag
+    keys follow the caller's input order rather than an arbitrary storage order.
+    """
+    seen, tags = set(), []
+    for row in rows:
+        tag = row.get('canonicalTag')
+        if tag is None or tag in seen or not eligible(row):
+            continue
+        seen.add(tag)
+        tags.append(tag)
+    return tags
+
+def resolve_wiki(c, rows, limit, chars):
+    """Wiki excerpts for resolved canonicalTags; a missing page still occupies a slot."""
+    targets = canonical_targets(rows, lambda row: row['resolution'] == 'resolved')
+    shown = targets[:limit]
+    items = []
+    for tag in shown:
+        # canonicalTag is DB-derived, so the public 256-byte tag check of lookup must not
+        # be re-applied; an official name longer than that is legitimate input here.
+        row = c.execute(f"SELECT {projection(chars)} FROM wiki_data WHERE tag_name = ?", [tag]).fetchone()
+        items.append({'input': tag, 'found': row is not None, 'item': item(row) if row else None})
+    return {'rows': items, 'omitted': len(targets) - len(shown), 'absenceScope': 'local-wiki-only'}
+
+def resolve_implications(c, rows, schema):
+    """Direct active implications per eligible canonicalTag, with the action's coverage shape."""
+    from tag_metadata import state
+    coverage = state(c, 'implications')
+    targets = canonical_targets(rows, lambda row: row['resolution'] == 'resolved' and row['registration'] == 'registered' and row['isDeprecated'] is False)
+    by_tag = {}
+    for tag in targets:
+        # schema 0 has no relation table; the guard is explicit rather than implied by
+        # resolve always returning unresolved rows there.
+        values = [] if schema != 2 else [r[0] for r in c.execute("SELECT DISTINCT consequent_name FROM tag_implications WHERE antecedent_name=? AND status='active' ORDER BY consequent_name LIMIT 101", [tag])]
+        by_tag[tag] = {'impliedTags': values[:100], 'truncated': len(values) > 100}
+    return {'status': 'ok' if coverage.get('complete') else 'partial', 'coverage': coverage,
+            'directOnly': True, 'changesPrompt': False, 'byTag': by_tag}
+
 def query(request, config, *, legacy=False):
     if not isinstance(request, dict):
         raise LocalError("invalid-input", "JSONオブジェクトを指定してください。")
@@ -114,16 +179,19 @@ def query(request, config, *, legacy=False):
     with readonly(config["wikiDatabase"], config["timeoutSeconds"], verified=not legacy) as (c, manifest):
         schema = check_wiki_schema(c)
         capabilities = ['search','get','lookup','status']
-        if schema == 2: capabilities += ['resolve','implications','wiki-links']
+        if schema == 2: capabilities += ['resolve','implications','wiki-links','resolve-wiki','resolve-implications']
         if request.get("expectedDataVersion") is not None and (not manifest or request["expectedDataVersion"] != manifest["dataVersion"]):
             raise LocalError("version-mismatch", "データ版が変わりました。ページを混在させず最初から取得してください。")
         if action == "search": result = search(c, request, config, legacy=legacy)
         elif action == "get": result = detail(c, request, config)
         elif action == "lookup": result = lookup(c, request, config)
         elif action == 'resolve':
-            reject_unknown(request, {'action','tags','expectedDataVersion'})
+            reject_unknown(request, RESOLVE_ARGUMENTS)
+            include_wiki, include_implications, wiki_limit, wiki_chars = resolve_retrieval(request, config)
             from tag_metadata import resolve
             result = resolve(c,request.get('tags'))
+            if include_wiki:result['wiki'] = resolve_wiki(c,result['rows'],wiki_limit,wiki_chars)
+            if include_implications:result['implications'] = resolve_implications(c,result['rows'],schema)
         elif action == 'implications':
             reject_unknown(request, {'action','tag','expectedDataVersion'})
             from tag_metadata import implications

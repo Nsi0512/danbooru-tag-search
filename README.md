@@ -173,7 +173,7 @@ The nine actions:
 | `search` | `mode` (`tag`/`desc`/`all`), `keywords`, optional `match`, `category`, `limit`, `offset` | Tags matching the name and/or description |
 | `get` | `tag`, optional `offset`, `limit` | One tag's wiki entry; the description is cut at `limit` characters (default 4000) — page through the rest with `offset` set to the returned `nextDescriptionOffset` |
 | `lookup` | `tags` (up to 15) | Found/not-found plus entry for each named tag |
-| `resolve` | `tags` | Canonical tag names after following aliases |
+| `resolve` | `tags`, optional `includeWiki`, `wikiLimit`, `descriptionChars`, `includeImplications` | Canonical tag names after following aliases; optionally also wiki excerpts and implications |
 | `implications` | `tag` | Tags directly implied by the given tag |
 | `wiki-links` | `tag` | Tags linked from the given tag's wiki page |
 | `status` | — | Row count and per-dataset state of the wiki database |
@@ -191,6 +191,16 @@ without a wiki page and still be invisible to them. To check whether a tag
 name exists at all — and to follow aliases to the canonical name — use
 `resolve`, which answers from the tag and alias tables and also reports
 whether the resolved tag has a wiki page (`wikiPresent`).
+
+`resolve` can fetch more in the same call. With `"includeWiki": true` the
+response gains a `wiki` block: excerpts for the first `wikiLimit` resolved
+canonical tags (1–15, default 3), each cut at `descriptionChars` (default
+2048); a tag without a wiki page still occupies a slot and returns
+`found: false`. With `"includeImplications": true` it gains an
+`implications` block with the direct implications of each resolved,
+registered, non-deprecated tag. These four arguments belong to `resolve`
+only — passing them to another action is an `invalid-input` error — and
+they are validated even when the switches are off.
 
 There is also a legacy positional form for quick manual checks:
 
