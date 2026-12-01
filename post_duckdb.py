@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 ARTIFACT_NAME = 'danbooru_posts.duckdb'
+GENERATION_PATTERN = re.compile(r'danbooru_posts\.[0-9a-f]{32}\.duckdb')
 RECORD_SUFFIX = '.record.json'
 EXT_DIR_NAME = '.duckdb_ext'
 FORMAT_VERSION = 1
@@ -24,8 +26,17 @@ def now():
     return datetime.now(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
 
 
-def artifact_path(root):
-    return Path(root) / ARTIFACT_NAME
+def artifact_path(root, record=None):
+    """記録が指す成果物のパス。世代別名と従来の固定名だけを許可し、それ以外は None。
+
+    記録に成果物名が無い場合は従来の固定名として扱う（移行期の互換）。
+    """
+    name = (record or {}).get('artifact') or ARTIFACT_NAME
+    if name == ARTIFACT_NAME:
+        return Path(root) / ARTIFACT_NAME
+    if isinstance(name, str) and GENERATION_PATTERN.fullmatch(name):
+        return Path(root) / name
+    return None
 
 
 def record_path(root):
@@ -65,7 +76,9 @@ def open_session(root, record, source_version):
         return None, 'duckdb-missing'
     if record.get('duckdbVersion') != duckdb.__version__:
         return None, 'duckdb-version-mismatch'
-    path = artifact_path(root)
+    path = artifact_path(root, record)
+    if path is None:
+        return None, 'artifact-name-invalid'
     try:
         if not path.is_file():
             return None, 'artifact-missing'

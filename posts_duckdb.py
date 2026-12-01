@@ -16,16 +16,19 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-CONVERTER_VERSION = '1.0.0'
+CONVERTER_VERSION = '1.1.0'
 FORMAT_VERSION = 1
 DUCKDB_FILENAME = 'danbooru_posts.duckdb'
+GENERATION_PATTERN = re.compile(r'danbooru_posts\.[0-9a-f]{32}\.duckdb')
 RECORD_SUFFIX = '.record.json'
+RETAINED_SUFFIX = '.retained.json'
 FAILURE_SUFFIX = '.failure.json'
 LOCK_SUFFIX = '.convert.lock'
 EXT_DIR_NAME = '.duckdb_ext'
@@ -82,10 +85,38 @@ def paths(root, config):
         'source': db,
         'duckdb': root / DUCKDB_FILENAME,
         'record': root / (DUCKDB_FILENAME + RECORD_SUFFIX),
+        'retained': root / (DUCKDB_FILENAME + RETAINED_SUFFIX),
         'failure': root / (DUCKDB_FILENAME + FAILURE_SUFFIX),
         'lock': root / (DUCKDB_FILENAME + LOCK_SUFFIX),
         'ext': root / EXT_DIR_NAME,
     }
+
+
+def generation_name(artifact_sha256):
+    """成果物の世代別名。内容ハッシュの先頭32桁で決まる。"""
+    return f'danbooru_posts.{artifact_sha256[:32]}.duckdb'
+
+
+def resolve_artifact(root, record):
+    """記録が指す成果物のパス。世代別名と従来の固定名だけを許可し、それ以外は None。"""
+    name = (record or {}).get('artifact') or DUCKDB_FILENAME
+    if name == DUCKDB_FILENAME:
+        return Path(root) / DUCKDB_FILENAME
+    if isinstance(name, str) and GENERATION_PATTERN.fullmatch(name):
+        return Path(root) / name
+    return None
+
+
+def cleanup_generations(root, keep_names):
+    """現行・前世代の記録が指すもの以外の成果物ファイルを消す（固定名の旧実体も対象）。"""
+    for entry in Path(root).iterdir():
+        if entry.name in keep_names:
+            continue
+        if GENERATION_PATTERN.fullmatch(entry.name) or entry.name == DUCKDB_FILENAME:
+            try:
+                entry.unlink()
+            except OSError:
+                pass
 
 
 def duckdb_module():
@@ -419,7 +450,7 @@ def _convert(root, config, p, activate=True, log=print):
     log(f'DuckDB: {duckdb.__version__} / 変換ツール: {CONVERTER_VERSION}')
     log(f'一時領域: {tmp_dir}')
 
-    switch_started = False
+    placed_path = None
     try:
         con = None
         try:
@@ -472,6 +503,8 @@ def _convert(root, config, p, activate=True, log=print):
         bytes_ = tmp_artifact.stat().st_size
         t['hash'] = round(time.perf_counter() - t0, 2)
 
+        gen_name = generation_name(artifact_sha)
+        gen_path = p['root'] / gen_name
         record = {
             'formatVersion': FORMAT_VERSION,
             'datasetId': manifest.get('datasetId'),
@@ -480,21 +513,37 @@ def _convert(root, config, p, activate=True, log=print):
             'converterVersion': CONVERTER_VERSION,
             'rows': duck['rows'],
             'eligiblePosts': duck['eligible'],
-            'artifact': DUCKDB_FILENAME,
+            'artifact': gen_name,
             'artifactBytes': bytes_,
             'artifactSha256': artifact_sha,
             'convertedAt': now(),
             'activated': bool(activate),
         }
 
-        # 切替は「未有効の記録 → 成果物 → 有効な記録」の順に行う。
-        # どこで止まっても検索側は記録なし／未有効／版不一致のいずれかになり、SQLite 経路へ落ちる。
+        # 成果物は世代別名で先に配置し、記録の切替は最後に原子的に行う。
+        # 切替の前に止まっても、現行の記録と成果物の対は無傷で残る。
         t0 = time.perf_counter()
-        switch_started = True
-        _write_json_atomic(p['record'], {**record, 'activated': False, 'state': 'switching'})
-        os.replace(tmp_artifact, p['duckdb'])
-        _write_json_atomic(p['record'], {**record, 'activated': bool(activate),
-                                         'state': 'active' if activate else 'built'})
+        if gen_path.is_file() and sha256_file(gen_path) == artifact_sha:
+            # 同じ内容の世代が既にある場合は置き換えない（一時側を捨てる）
+            tmp_artifact.unlink()
+        else:
+            os.replace(tmp_artifact, gen_path)
+            placed_path = gen_path
+        if activate:
+            # 有効化の直前に、正本が変換開始時点から変わっていないか再確認する
+            manifest_now = localdb.verified_identity(source)
+            if manifest_now['dataVersion'] != source_version:
+                raise ConvertError('source-changed',
+                                   '変換中に正本が更新されました。有効化せずに中止します。')
+            previous = read_record(p['record'])
+            if previous is not None:
+                _write_json_atomic(p['retained'], previous)
+            _write_json_atomic(p['record'], {**record, 'activated': True, 'state': 'active'})
+            keep = {gen_name}
+            retained = read_record(p['retained'])
+            if retained and retained.get('artifact'):
+                keep.add(retained['artifact'])
+            cleanup_generations(p['root'], keep)
         t['activate'] = round(time.perf_counter() - t0, 2)
 
         if p['failure'].exists():
@@ -502,18 +551,19 @@ def _convert(root, config, p, activate=True, log=print):
         _remove_tree(tmp_dir)
         t['total'] = round(time.perf_counter() - started, 2)
         log(f'有効化: {"済み" if activate else "無効（--no-activate）"}')
-        log(f'成果物: {p["duckdb"]} {bytes_:,} bytes sha256={artifact_sha}')
+        log(f'成果物: {gen_path} {bytes_:,} bytes sha256={artifact_sha}')
         log('時間: ' + ', '.join(f'{k}={v}s' for k, v in t.items()))
         return {'record': record, 'recordPath': str(p['record']), 'timings': t,
-                'artifactPath': str(p['duckdb']), 'duckdbFile': duckdb.__file__,
+                'artifactPath': str(gen_path), 'duckdbFile': duckdb.__file__,
                 'warnings': warnings}
     except BaseException as e:
-        if switch_started:
-            # 切替中に失敗した: 記録を確実に未有効へ倒す（旧記録が新成果物を指し続けない）
+        if placed_path is not None:
+            # 配置したが記録から参照されていない世代ファイルは片付ける。
+            # 現行の記録と成果物の対には触れていない。
             try:
                 cur = read_record(p['record'])
-                if isinstance(cur, dict) and cur.get('activated') is not False:
-                    _write_json_atomic(p['record'], {**cur, 'activated': False, 'state': 'failed'})
+                if not cur or cur.get('artifact') != placed_path.name:
+                    placed_path.unlink(missing_ok=True)
             except Exception:
                 pass
         temp_removed = _remove_tree(tmp_dir, strict=False)
@@ -522,7 +572,7 @@ def _convert(root, config, p, activate=True, log=print):
                    'sourceDataVersion': source_version,
                    'code': getattr(e, 'code', 'conversion-failed'),
                    'message': str(e)[:2000],
-                   'switchStarted': switch_started,
+                   'switchStarted': False,
                    'tempRemoved': temp_removed}
         try:
             p['failure'].write_text(json.dumps(failure, ensure_ascii=False, indent=2) + '\n',
@@ -538,15 +588,18 @@ def verify_only(root, config, log=print):
     import localdb
     manifest = localdb.verified_identity(p['source'])
     record = read_record(p['record'])
-    ok, why = record_valid(record, manifest['dataVersion'], duckdb.__version__, p['duckdb'])
+    artifact = resolve_artifact(p['root'], record)
+    if artifact is None:
+        raise ConvertError('record-invalid', '変換記録が使えません: artifact-name-invalid')
+    ok, why = record_valid(record, manifest['dataVersion'], duckdb.__version__, artifact)
     if not ok:
         raise ConvertError('record-invalid', f'変換記録が使えません: {why}')
-    con = connect_readonly(p['duckdb'], p['ext'])
+    con = connect_readonly(artifact, p['ext'])
     try:
         check_tables(con)
     finally:
         con.close()
-    actual = sha256_file(p['duckdb'])
+    actual = sha256_file(artifact)
     if actual != record['artifactSha256']:
         raise ConvertError('artifact-hash-mismatch', '成果物のハッシュが記録と違います。')
     log(f'検査OK: データ版 {record["sourceDataVersion"]} / DuckDB {record["duckdbVersion"]} / '
