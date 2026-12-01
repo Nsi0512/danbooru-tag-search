@@ -92,13 +92,22 @@ def open_session(root, record, source_version):
 
 
 def count_all(con, tag_ids):
-    """指定タグをすべて持つ対象投稿の件数（整数）。"""
-    base, others = tag_ids[0], list(tag_ids[1:])
-    sql = ('SELECT count(*) FROM post_tags a JOIN posts p ON p.id=a.post_id '
-           'WHERE a.tag_id=? AND p.is_deleted=0 AND p.is_pending=0 AND p.is_banned=0')
-    sql += ''.join(' AND EXISTS(SELECT 1 FROM post_tags o WHERE o.post_id=a.post_id AND o.tag_id=?)'
-                   for _ in others)
-    return con.execute(sql, [base] + others).fetchone()[0]
+    """指定タグをすべて持つ対象投稿の件数（整数）。
+
+    件数の少ないタグから数える。並べ替えは tag_counts の控えで決めるだけで、
+    返す件数は対象投稿そのものを数えた正確な値。
+    """
+    sizes = {}
+    for tid in tag_ids:
+        row = con.execute('SELECT count FROM tag_counts WHERE tag_id=?', [tid]).fetchone()
+        sizes[tid] = row[0] if row else 0
+    ordered = sorted(tag_ids, key=lambda tid: sizes[tid])
+    common = ('SELECT pt.post_id FROM post_tags pt JOIN posts p ON p.id=pt.post_id '
+              'WHERE pt.tag_id=? AND p.is_deleted=0 AND p.is_pending=0 AND p.is_banned=0')
+    for _ in ordered[1:]:
+        common = (f'SELECT p2.post_id FROM post_tags p2 SEMI JOIN ({common}) prior '
+                  'USING(post_id) WHERE p2.tag_id=?')
+    return con.execute(f'SELECT count(*) FROM ({common}) matched', ordered).fetchone()[0]
 
 
 def related_candidates(con, anchor_id):
