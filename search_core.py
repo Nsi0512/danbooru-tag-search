@@ -40,24 +40,47 @@ def search_sql(mode, keywords, match="literal", category=None, *, tag_keywords=N
         column: ["%" + (s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") if match == "literal" else s) + "%" for s in words]
         for column, words in [("tag_name", name_keywords), ("description", keywords)]
     }
-    tests = []
-    if mode in ("tag", "all"):
-        tests.append(("tag_name = ?", ["_".join(name_keywords)], 0))
-    for column, priority in [("tag_name", 1), ("description", 2), ("tag_name", 3), ("description", 4)]:
-        if (column == "tag_name" and mode == "desc") or (column == "description" and mode == "tag"):
-            continue
-        joiner = " AND " if priority < 3 else " OR "
+    if mode == "desc" and len(keywords) > 1:
         escape = " ESCAPE '\\'" if match == "literal" else ""
-        patterns = patterns_by_column[column]
-        tests.append(("(" + joiner.join(column + " LIKE ?" + escape for _ in patterns) + ")", patterns, priority))
-    case = "CASE " + " ".join(f"WHEN {sql} THEN {rank}" for sql, _, rank in tests) + " END"
-    conditions = "(" + " OR ".join(sql for sql, _, _ in tests) + ")"
-    case_params = [p for _, ps, _ in tests for p in ps]
-    where_params = list(case_params)
+        hits = " + ".join(f"(description LIKE ?{escape})" for _ in keywords)
+        case = f"CASE coalesce({hits},0) WHEN 0 THEN NULL WHEN {len(keywords)} THEN 2 ELSE 4 END"
+        params = list(patterns_by_column["description"])
+    else:
+        tests = []
+        if mode in ("tag", "all"):
+            tests.append(("tag_name = ?", ["_".join(name_keywords)], 0))
+        for column, priority in [("tag_name", 1), ("description", 2), ("tag_name", 3), ("description", 4)]:
+            if (column == "tag_name" and mode == "desc") or (column == "description" and mode == "tag"):
+                continue
+            if priority >= 3 and len(keywords) == 1:
+                continue
+            joiner = " AND " if priority < 3 else " OR "
+            escape = " ESCAPE '\\'" if match == "literal" else ""
+            patterns = patterns_by_column[column]
+            tests.append(("(" + joiner.join(column + " LIKE ?" + escape for _ in patterns) + ")", patterns, priority))
+        case = "CASE " + " ".join(f"WHEN {sql} THEN {rank}" for sql, _, rank in tests) + " END"
+        params = [p for _, ps, _ in tests for p in ps]
+    where = " WHERE category=?" if category is not None else ""
     if category is not None:
-        conditions += " AND category = ?"
-        where_params.append(category)
-    return case, conditions, case_params, where_params
+        params.append(category)
+    # OFFSET prevents SQLite from flattening ranked and substituting CASE at
+    # every reference. Only keys and ranks flow through sorting/materialization.
+    return f"SELECT tag_name, {case} AS priority FROM wiki_data{where} LIMIT -1 OFFSET 0", params
+
+
+def search_page_sql(ranked, chars, total):
+    matched = "SELECT tag_name, priority FROM ranked WHERE priority IS NOT NULL"
+    # Only the total variant consumes matched twice.
+    materialize = "MATERIALIZED" if total else ""
+    sql = f"""WITH ranked AS ({ranked}), matched AS {materialize} ({matched}),
+              page AS MATERIALIZED (SELECT * FROM matched ORDER BY priority, tag_name LIMIT ? OFFSET ?)
+              SELECT {projection(chars)}, page.priority"""
+    if total:
+        return sql + """, totals.n AS total FROM (SELECT count(*) AS n FROM matched) totals
+                       LEFT JOIN page ON true LEFT JOIN wiki_data USING(tag_name)
+                       ORDER BY page.priority, page.tag_name"""
+    return sql + " FROM page JOIN wiki_data USING(tag_name) ORDER BY page.priority, page.tag_name"
+
 
 def reject_unknown(request, allowed):
     if not isinstance(request, dict) or set(request) - allowed:
@@ -75,10 +98,13 @@ def search(c, request, config, *, legacy=False):
         raise LocalError("invalid-input", "includeTotalはbooleanです。")
     normalize_names = not legacy and match == "literal" and mode in ("tag", "all")
     tag_keywords = [word.replace(" ", "_") for word in keywords] if normalize_names else keywords
-    case, where, cp, wp = search_sql(mode, keywords, match, request.get("category"), tag_keywords=tag_keywords)
-    rows = c.execute(f"SELECT {projection(chars)}, {case} AS priority FROM wiki_data WHERE {where} ORDER BY priority, tag_name LIMIT ? OFFSET ?", cp + wp + [limit+1, offset]).fetchall()
+    ranked, params = search_sql(mode, keywords, match, request.get("category"), tag_keywords=tag_keywords)
+    sql = search_page_sql(ranked, chars, total_flag)
+    rows = c.execute(sql, [*params, limit+1, offset]).fetchall()
+    total = rows[0]["total"] if total_flag else None
+    if total_flag and rows[0]["priority"] is None:
+        rows = []
     more, page = len(rows) > limit, rows[:limit]
-    total = c.execute("SELECT count(*) FROM wiki_data WHERE " + where, wp).fetchone()[0] if total_flag else None
     matching = {"mode": mode, "match": match, "andScope": "each-field", "normalization": "none-exact-phrase-joined-with-underscore", "likeCase": "sqlite-default"}
     if not legacy:
         if normalize_names:
